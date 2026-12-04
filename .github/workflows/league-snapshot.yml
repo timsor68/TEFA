@@ -1,0 +1,42 @@
+name: Uppdatera TEFA:s gemensamma matchdata
+
+on:
+  schedule:
+    - cron: '27 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'fetch-tefa-snapshot.mjs'
+      - '.github/workflows/league-snapshot.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tefa-league-snapshot
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node fetch-tefa-snapshot.mjs
+      - name: Publicera verifierad data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add league-snapshot.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Uppdatera TEFA:s matchdata"
+          for attempt in 1 2 3; do
+            git pull --rebase origin main || exit 1
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 3
+          done
+          exit 1
