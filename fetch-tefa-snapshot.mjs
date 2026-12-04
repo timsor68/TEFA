@@ -16,7 +16,7 @@ class DCLogic {
   setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); }
 }
 const context = { DCLogic, localStorage, window: { localStorage }, Date, setTimeout, clearTimeout, AbortController, console };
-vm.runInNewContext(script[1] + '\nthis.appClass=Component;this.leagues=LEAGUES;this.season=SEASONS[0];this.version=ESPN_MATCH_SYNC_VERSION;', context);
+vm.runInNewContext(script[1] + '\nthis.appClass=Component;this.leagues=LEAGUES;this.season=SEASONS[0];this.version=ESPN_MATCH_SYNC_VERSION;this.finishedFixture=finishedFixture;this.summaryUrl=espnSummaryUrl;', context);
 let saved;
 try {
   saved = JSON.parse(await readFile(output, 'utf8'));
@@ -49,6 +49,7 @@ async function getJson(url, options = {}) {
   return r.json();
 }
 let good = 0, preserved = 0;
+const updatedIds = new Set();
 async function syncOne(league) {
   const app = new context.appClass();
   const id = app.bucketId(league.key, seasonKey);
@@ -75,9 +76,14 @@ async function syncOne(league) {
     }
     // Never ship estimated fixtures into the shared feed.
     data.fixtures = Object.fromEntries(verified.map(f=>[f.uid,f]));
-    data.summaries = {};
+    const finishedIds = new Set(verified.filter(context.finishedFixture).map(f => String(f.espnId)));
+    data.summaries = Object.fromEntries(Object.entries(data.summaries || {}).filter(([eid, m]) =>
+      finishedIds.has(eid) && m?.statVersion === 1));
+    data.statsRetry = Object.fromEntries(Object.entries(data.statsRetry || {}).filter(([eid, retry]) =>
+      finishedIds.has(eid) && retry > Date.now()));
     data.fullSeedAt = cold ? now.toISOString() : previous.fullSeedAt;
     buckets[id] = data;
+    updatedIds.add(id);
     good++;
     console.log(league.key, verified.length+' fixtures', distinct.size+' clubs');
   } catch (error) {
@@ -90,6 +96,50 @@ await Promise.all(Array.from({ length: 2 }, async () => {
   while (next < leagues.length) await syncOne(leagues[next++]);
 }));
 if (!good) throw Error('No league was validated; existing file was not changed');
+
+// Per-run budget with round-robin league coverage: never query every match in one burst.
+const budget = 72;
+const queue = [];
+const ready = leagues.map(l => {
+  const bid = l.key + '|' + seasonKey, data = buckets[bid];
+  if (!data || !updatedIds.has(bid)) return null;
+  const app = new context.appClass();
+  const candidates = Object.values(data.fixtures)
+    .filter(f => context.finishedFixture(f) && f.espnId && !data.summaries[f.espnId] && !data.statsRetry[f.espnId])
+    .sort((a,b) => new Date(b.date) - new Date(a.date));
+  return { league:l.key, data, app, candidates };
+}).filter(Boolean).sort((a,b) => Object.keys(a.data.summaries).length - Object.keys(b.data.summaries).length);
+while (queue.length < budget && ready.some(r => r.candidates.length)) {
+  for (const r of ready) {
+    if (queue.length >= budget) break;
+    if (r.candidates.length) queue.push([r, r.candidates.shift()]);
+  }
+}
+let statNext = 0, statsNew = 0;
+await Promise.all(Array.from({ length: 4 }, async () => {
+  while (statNext < queue.length) {
+    const [r, match] = queue[statNext++], id = String(match.espnId);
+    try {
+      const raw = await getJson(context.summaryUrl(r.league) + '?event=' + encodeURIComponent(id) + '&enable=lineups,rosters');
+      const status = raw.header?.competitions?.[0]?.status?.type;
+      if (status && status.completed === false) throw Error('not confirmed finished');
+      const m = r.app.parseSummary(raw, match.home, match.away, r.data.teams);
+      if (!m || (!Object.values(m.home).some(Number.isFinite) &&
+          !Object.values(m.away).some(Number.isFinite) && !Object.values(m.goals?.coverage || {}).some(Boolean))) {
+        r.data.statsRetry[id] = Date.now() + 24 * 3600000;
+        continue;
+      }
+      // Compact stats only. Opening a match still loads the full lineups and timeline on demand.
+      delete m.lineups;
+      r.data.summaries[id] = m;
+      statsNew++;
+    } catch (error) {
+      r.data.statsRetry[id] = Date.now() + 2 * 3600000;
+      console.warn('summary',r.league,id,error.message);
+    }
+  }
+}));
+console.log('Added', statsNew, 'verified match summaries from', queue.length, 'requests.');
 for (const key of Object.keys(buckets)) if (!key.endsWith('|'+seasonKey)) delete buckets[key];
 await writeFile(output+'.tmp', JSON.stringify({ version:context.version, generatedAt:now.toISOString(), buckets })+'\n');
 await rename(output+'.tmp', output);
