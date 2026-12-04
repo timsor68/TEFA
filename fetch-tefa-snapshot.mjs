@@ -67,12 +67,36 @@ async function syncOne(league) {
     await app.syncLeagueData(league.key, seasonKey, { skipSummaries: true, skipFpl: true, skipOpenFootball: true });
     const data = app.bucket(league.key, seasonKey), matches = Object.values(data.fixtures);
     const verified = matches.filter(f => f.src === 'espn');
-    const distinct = new Set(data.standings?.map(r => r.code));
-    const availability = code => verified.some(f => f.home === code || f.away === code);
-    const coverage = data.standings?.every(row => !row.played || availability(row.code));
-    if (!data.sources.espnScores?.ok || !data.sources.table?.ok || data.standingsComputed ||
-        !data.standings?.length || distinct.size !== data.standings.length || !coverage || !verified.length) {
-      throw Error('source coverage did not pass validation');
+    if (!data.sources.espnScores?.ok) {
+      throw Error('scoreboard incomplete: ' + (data.sources.espnScores?.err || 'no usable response'));
+    }
+    const standings = data.standings || [];
+    const distinct = new Set(standings.map(r => r.code));
+    if (!data.sources.table?.ok || data.standingsComputed || !standings.length ||
+        distinct.size !== standings.length || standings.some(r => !r.code || !Number.isInteger(r.played) || r.played < 0)) {
+      throw Error('official standings unavailable or invalid: ' + (data.sources.table?.err || 'no complete official table'));
+    }
+    if (!verified.length) throw Error('no verified fixtures');
+    // Only completed matches count. A future or postponed fixture cannot hide a gap.
+    // If the feed covers a different competition phase than the table, fail closed.
+    // Keep the previous verified snapshot (when available) instead of replacing it.
+    const counts = new Map(standings.map(r => [r.code, 0]));
+    const seenFinished = new Set();
+    for (const f of verified.filter(context.finishedFixture)) {
+      if (!counts.has(f.home) || !counts.has(f.away) || f.home === f.away) {
+        throw Error('completed fixture outside official standings: ' + f.home + '/' + f.away);
+      }
+      const id = String(f.espnId || '');
+      if (!id || seenFinished.has(id)) throw Error('missing or duplicate completed ESPN match ID: ' + id);
+      seenFinished.add(id);
+      counts.set(f.home, counts.get(f.home) + 1);
+      counts.set(f.away, counts.get(f.away) + 1);
+    }
+    const gaps = standings.filter(r => counts.get(r.code) !== r.played);
+    if (gaps.length) {
+      const sample = gaps.slice(0, 6).map(r => r.code + ' ' + counts.get(r.code) + '/' + r.played);
+      throw Error('completed matches differ from official table for ' + gaps.length +
+        ' clubs (fixtures/table: ' + sample.join(', ') + ')');
     }
     // Never ship estimated fixtures into the shared feed.
     data.fixtures = Object.fromEntries(verified.map(f=>[f.uid,f]));
