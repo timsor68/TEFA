@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { buildResultsPage } from './build-results.mjs';
 
 const output = process.env.TEFA_OUTPUT || 'league-snapshot.json';
-const site = await readFile('analysis.html', 'utf8');
+const site = await readFile('index.html', 'utf8');
 const embedded = site.match(/<script type="__bundler\/template">([\s\S]*?)<\/script>/);
 if (!embedded) throw Error('TEFA template missing');
 const template = JSON.parse(embedded[1]);
@@ -170,8 +170,8 @@ for (const key of Object.keys(buckets)) if (!key.endsWith('|'+seasonKey)) delete
 await writeFile(output+'.tmp', JSON.stringify({ version:context.version, generatedAt:now.toISOString(), buckets })+'\n');
 if (!process.env.TEFA_OUTPUT && !process.env.TEFA_LEAGUES) {
   const page = buildResultsPage({version:context.version, generatedAt:now.toISOString(), buckets}, Object.fromEntries(context.leagues.map(l=>[l.key,l.label])), +now);
-  await writeFile('index.html.tmp',page);
+  await writeFile('resultat.html.tmp',page);
 }
 await rename(output+'.tmp', output);
-if (!process.env.TEFA_OUTPUT && !process.env.TEFA_LEAGUES) await rename('index.html.tmp','index.html');
+if (!process.env.TEFA_OUTPUT && !process.env.TEFA_LEAGUES) await rename('resultat.html.tmp','resultat.html');
 console.log('Published',good,'updated;',preserved,'unchanged after source errors.');
